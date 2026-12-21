@@ -556,7 +556,7 @@
     classes: [],                // ["class_0", ...]
     classGroup: [],              // parallel array: group label per class id
     groupOrder: ["Custom"],      // section names; Custom always kept
-    activeClassId: 0,
+    activeClassId: -1,            // -1: the user has not picked a class
     profiles: {},                // name -> {classes, classGroup, groupOrder}
     activeProfile: "",           // profile currently loaded in the panel
     profilesReady: false,        // true after the first load/seed so we don't POST empty
@@ -656,8 +656,7 @@
     state.classGroup = groupForId;
     state.groupOrder = groupOrder && groupOrder.length ? groupOrder.slice() : ["Custom"];
     uniqueGroups();
-    if (!state.classes.length) state.activeClassId = 0;
-    else if (state.activeClassId >= state.classes.length) state.activeClassId = 0;
+    if (state.activeClassId >= state.classes.length) state.activeClassId = -1;
     persistClasses();
     renderClassList();
     renderSidePanels();
@@ -714,7 +713,7 @@
 
   function getClassIds(poly) {
     if (!poly) return [];
-    if (Array.isArray(poly.classIds) && poly.classIds.length) {
+    if (Array.isArray(poly.classIds)) {
       return [...new Set(poly.classIds.map(Number))];
     }
     if (poly.classId !== undefined && poly.classId !== null) return [Number(poly.classId)];
@@ -722,9 +721,9 @@
   }
 
   function applyClassIds(poly, ids) {
-    const unique = [...new Set(ids.map(Number))];
-    poly.classIds = unique.length ? unique : [0];
-    poly.classId = poly.classIds[0];
+    const unique = [...new Set(ids.map(Number))].filter(id => id >= 0);
+    poly.classIds = unique;   // empty: no class yet, so not written to the label file
+    poly.classId = unique.length ? unique[0] : -1;
   }
 
   function makePoly(classIds, points) {
@@ -742,7 +741,7 @@
     return getClassIds(state.polygons[state.selectedPoly]).includes(id);
   }
 
-  function classColor(id) { return PALETTE[id % PALETTE.length]; }
+  function classColor(id) { return id >= 0 ? PALETTE[id % PALETTE.length] : "#b8bcc4"; }
 
   function keyLabelForId(id) {
     if (id >= 0 && id <= 9) return String(id);
@@ -1102,7 +1101,7 @@
         ? data.groupOrder
         : [];
       uniqueGroups();
-      if (state.classes.length && state.activeClassId >= state.classes.length) state.activeClassId = 0;
+      if (state.activeClassId >= state.classes.length) state.activeClassId = -1;
       return true;
     } catch (e) {
       return false;
@@ -1423,11 +1422,10 @@
         .filter(id => !drop.has(id))
         .map(id => oldToNew.get(id))
         .filter(id => id !== undefined);
-      if (mapped.length) applyClassIds(poly, mapped);
-      else if (state.classes.length) applyClassIds(poly, [0]);
+      applyClassIds(poly, mapped);
     });
     if (drop.has(state.activeClassId) || state.activeClassId >= state.classes.length) {
-      state.activeClassId = 0;
+      state.activeClassId = -1;
     } else if (oldToNew.has(state.activeClassId)) {
       state.activeClassId = oldToNew.get(state.activeClassId);
     }
@@ -2173,6 +2171,8 @@
     clearTimeout(autoSaveTimer);
     const f = state.files[state.index];
     state.polygons = [];
+    state.activeClassId = -1;   // every image starts with no class picked
+    renderClassList();
     state.selectedPoly = -1;
     state.undoStack = [];
     state.dirty = false;
@@ -2254,15 +2254,13 @@
         setSegmentStatus("auto-detect result skipped — you already started editing this image");
         return;
       }
-      const classId = clampClassId(state.activeClassId);
       state.polygons = (data.objects || []).map(o => makePoly(
-        [classId],
+        [],
         o.points.map(([x, y]) => [clamp01(x), clamp01(y)]),
       ));
       ensurePolygonSelected();
-      const name = classLabel(classId);
       setSegmentStatus(state.polygons.length
-        ? `${state.polygons.length} outline(s) via ${modelName} — class ${name}. Click a class to change.`
+        ? `${state.polygons.length} outline(s) via ${modelName} — no class yet. Select one and pick a class; outlines without a class are not saved.`
         : `no objects detected with ${modelName} — draw manually or use click-to-segment`);
     } catch (e) {
       if (isAbortError(e) || isStale(gen, stem)) return;
@@ -2338,7 +2336,7 @@
   function drawPolygon(poly, selected) {
     if (poly.points.length < 2) return;
     const ids = getClassIds(poly);
-    const color = classColor(ids[0] ?? 0);
+    const color = classColor(ids[0] ?? -1);
     ctx.beginPath();
     poly.points.forEach(([nx, ny], i) => {
       const [x, y] = imgToCanvas(nx, ny);
@@ -2667,7 +2665,9 @@
       state.selectedPoly = state.polygons.length - 1;
       markDirty();
       draw(); renderSidePanels();
-      setSegmentStatus(`polygon added ✓ (${modelName}) — class ${classLabel(state.activeClassId)}. Click another class to replace, or Shift-click to add a second class.`);
+      setSegmentStatus(state.activeClassId >= 0
+        ? `polygon added ✓ (${modelName}) — class ${classLabel(state.activeClassId)}. Click another class to replace, or Shift-click to add a second class.`
+        : `polygon added (${modelName}) — pick a class, or it will not be saved`);
     } catch (e) {
       if (isAbortError(e) || isStale(gen, stem)) return;
       setSegmentStatus("server unreachable — run: python scripts/segment_server.py");
@@ -2937,7 +2937,7 @@
       state.polygons.push(makePoly([state.activeClassId], state.draft));
       state.selectedPoly = state.polygons.length - 1;
       markDirty();
-      setStatus("polygon added");
+      setStatus(state.activeClassId >= 0 ? "polygon added" : "polygon added — pick a class, or it will not be saved");
     } else {
       setStatus("need at least 3 points — cancelled");
     }
@@ -3320,7 +3320,7 @@
           <div class="pi-top">
             <span class="pi-name">${getClassIds(p).map(id =>
               `<span style="color:${classColor(id)}">${escapeHtml(classLabel(id))}</span>`
-            ).join('<span style="color:var(--text-faint)"> + </span>')}</span>
+            ).join('<span style="color:var(--text-faint)"> + </span>') || "no class (not saved)"}</span>
             <span style="color:var(--text-faint)">#${idx}</span>
             <button type="button" class="pi-del" data-del-poly="${idx}" title="Delete this polygon">×</button>
           </div>
