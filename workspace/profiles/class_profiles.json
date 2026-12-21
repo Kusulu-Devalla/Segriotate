@@ -1,38 +1,34 @@
 {
   "version": 1,
-  "active": "testing-profile",
+  "active": "swiggy_tomato",
   "profiles": {
-    "Default": {
+    "swiggy_tomato": {
       "classes": [
-        "Export Premium",
-        "Prime Export",
-        "Domestic Premium",
-        "Prime Retail",
-        "Standard Retail",
-        "Everyday Retail",
-        "Commercial",
-        "Value",
-        "Processing",
-        "Reject"
+        "accepted",
+        "unripe",
+        "bacterial_spot",
+        "multiple_bacterial_spot",
+        "jaundice",
+        "blossom_end_rot",
+        "crack",
+        "borer",
+        "oozing",
+        "rotten"
       ],
       "classGroup": [
-        "Export Quality (EXP)",
-        "Export Quality (EXP)",
-        "Domestic Premium (DOM)",
-        "Domestic Premium (DOM)",
-        "Retail Standard (RET)",
-        "Retail Standard (RET)",
-        "Commercial (COM)",
-        "Commercial (COM)",
-        "Non-Market (NMR)",
-        "Non-Market (NMR)"
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality",
+        "Tomato quality"
       ],
       "groupOrder": [
-        "Export Quality (EXP)",
-        "Domestic Premium (DOM)",
-        "Retail Standard (RET)",
-        "Commercial (COM)",
-        "Non-Market (NMR)",
+        "Tomato quality",
         "Custom"
       ]
     },

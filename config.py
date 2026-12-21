@@ -155,25 +155,19 @@ FORCE_CLASS_ID = None
 # unchanged.
 CLASS_MAP = {}
 
-# Final class names for data.yaml, indexed by subclass id.
-# Class types (EXP/DOM/RET/COM/NMR) are UI groups only and are not written
-# to YOLO .txt files. Subclass ids start at 0:
-#   Export Quality (EXP)   -> 0 Export Premium, 1 Prime Export
-#   Domestic Premium (DOM) -> 2 Domestic Premium, 3 Prime Retail
-#   Retail Standard (RET)  -> 4 Standard Retail, 5 Everyday Retail
-#   Commercial (COM)       -> 6 Commercial, 7 Value
-#   Non-Market (NMR)       -> 8 Processing, 9 Reject
+# Final class names for data.yaml, indexed by class id (swiggy_tomato profile).
+# Keep this in the same order as the editor's default class list.
 CLASS_NAMES = {
-    0: "Export Premium",
-    1: "Prime Export",
-    2: "Domestic Premium",
-    3: "Prime Retail",
-    4: "Standard Retail",
-    5: "Everyday Retail",
-    6: "Commercial",
-    7: "Value",
-    8: "Processing",
-    9: "Reject",
+    0: "accepted",
+    1: "unripe",
+    2: "bacterial_spot",
+    3: "multiple_bacterial_spot",
+    4: "jaundice",
+    5: "blossom_end_rot",
+    6: "crack",
+    7: "borer",
+    8: "oozing",
+    9: "rotten",
 }
 
 # ---------------------------------------------------------------------------

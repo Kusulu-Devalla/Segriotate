@@ -21,8 +21,8 @@ files on disk — nothing is uploaded.
   other `.pt` or TensorRT `.engine` you drop in) for fruit the model missed.
 - **Manual polygons** — draw by hand when neither model is right (`N`).
 - **Grading classes** — assign one or more classes per fruit (`0–9`,
-  `Shift+0–9` to add a second class). Types such as EXP / DOM / RET are
-  UI groups only; YOLO files store subclass ids `0–9`.
+  `Shift+0–9` to add a second class). Groups are UI headings
+  only; YOLO files store class ids `0–9`.
 - **Save** — writes YOLO segmentation `.txt` next to a paired labels folder.
   **Export ZIP** packs the current labels for backup or CVAT.
 
@@ -249,6 +249,11 @@ to Default and is still there after you relaunch.
 The file is plain JSON in the project root — back it up, commit it, or copy it
 to another machine.
 
+To share a class list, one person selects the profile and clicks **Download
+profile**, then sends the `.profile.json` file to everyone else. They click
+**Upload profile** (before opening images) and get the same names in the same
+order, so class ids match across machines.
+
 When a labels folder is open, the editor also writes two sidecars there (YOLO
 training ignores them because they do not match an image name):
 
@@ -259,20 +264,20 @@ training ignores them because they do not match an image name):
 > labelling images, ids get reused and existing `.txt` files will read back
 > under the new names. Start a new labels folder when you change taxonomy.
 
-Default subclasses (ids written to YOLO `.txt`):
+Default classes (ids written to YOLO `.txt`, profile `swiggy_tomato`):
 
-| Id | Name | Type (UI group) |
-|---|---|---|
-| 0 | Export Premium | Export Quality (EXP) |
-| 1 | Prime Export | Export Quality (EXP) |
-| 2 | Domestic Premium | Domestic Premium (DOM) |
-| 3 | Prime Retail | Domestic Premium (DOM) |
-| 4 | Standard Retail | Retail Standard (RET) |
-| 5 | Everyday Retail | Retail Standard (RET) |
-| 6 | Commercial | Commercial (COM) |
-| 7 | Value | Commercial (COM) |
-| 8 | Processing | Non-Market (NMR) |
-| 9 | Reject | Non-Market (NMR) |
+| Id | Name |
+|---|---|
+| 0 | accepted |
+| 1 | unripe |
+| 2 | bacterial_spot |
+| 3 | multiple_bacterial_spot |
+| 4 | jaundice |
+| 5 | blossom_end_rot |
+| 6 | crack |
+| 7 | borer |
+| 8 | oozing |
+| 9 | rotten |
 
 ## 5. Optional batch pipeline
 

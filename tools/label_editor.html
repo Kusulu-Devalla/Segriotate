@@ -375,6 +375,11 @@
           <button id="renameProfileBtn">Rename</button>
           <button id="deleteProfileBtn" class="danger">Delete</button>
         </div>
+        <div class="row" style="margin-top:6px;">
+          <button id="uploadProfileBtn" title="Load a profile file someone shared with you">Upload profile</button>
+          <button id="downloadProfileBtn" title="Save this class list as a file to share">Download profile</button>
+        </div>
+        <input type="file" id="profileFileInput" accept=".json,application/json" style="display:none">
         <div id="classProfileNote" class="class-profile-note"></div>
       </div>
 
@@ -525,17 +530,14 @@
   const EDGE_HIT_R = 6;        // px, hit radius for inserting a point on an edge
   const CLASSES_STORAGE_KEY = "mask-editor-classes-v3";
   const PROFILES_STORAGE_KEY = "mask-editor-class-profiles-v1";
-  const DEFAULT_PROFILE_NAME = "Default";
+  const DEFAULT_PROFILE_NAME = "swiggy_tomato";
   const AUTO_SAVE_MS = 500;
 
-  // Default fruit-grading taxonomy. YOLO .txt files store subclass ids only
-  // (0–9 for the defaults; custom classes continue 10, 11, …).
+  // Default taxonomy (swiggy_tomato). YOLO .txt files store the class id only
+  // (0–9 for the defaults; custom classes continue 10, 11, …). The group is a
+  // UI heading and is not written to the label files.
   const DEFAULT_GROUPS = [
-    { label: "Export Quality (EXP)",   names: ["Export Premium", "Prime Export"] },
-    { label: "Domestic Premium (DOM)", names: ["Domestic Premium", "Prime Retail"] },
-    { label: "Retail Standard (RET)",  names: ["Standard Retail", "Everyday Retail"] },
-    { label: "Commercial (COM)",       names: ["Commercial", "Value"] },
-    { label: "Non-Market (NMR)",       names: ["Processing", "Reject"] },
+    { label: "Tomato quality", names: ["accepted", "unripe", "bacterial_spot", "multiple_bacterial_spot", "jaundice", "blossom_end_rot", "crack", "borer", "oozing", "rotten"] },
   ];
 
   function buildDefaultClasses() {
@@ -703,6 +705,8 @@
     if (select) select.disabled = state.classesLocked;
     if (renameBtn) renameBtn.disabled = state.classesLocked;
     if (deleteBtn) deleteBtn.disabled = state.classesLocked;
+    const uploadBtn = $("uploadProfileBtn");
+    if (uploadBtn) uploadBtn.disabled = state.classesLocked;
     const hint = $("classLockHint");
     if (hint) hint.style.display = state.classesLocked ? "" : "none";
     renderClassList();
@@ -1331,6 +1335,82 @@
     if (ok) setStatus(`deleted class profile "${current}"`);
   }
 
+  // Profile files: one person builds the class list, everyone else uploads it,
+  // so names and ids (list order) are identical on every machine.
+  function downloadProfile() {
+    const name = (state.activeProfile || "").trim();
+    if (!name || !state.classes.length) {
+      setStatus("add at least one class before downloading a profile");
+      return;
+    }
+    const doc = { version: 1, active: name, profiles: { [name]: currentTaxonomy() } };
+    const blob = new Blob([JSON.stringify(doc, null, 2) + "\n"], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name.replace(/[\\\/:*?"<>|]+/g, "_") + ".profile.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+
+  // Returns [[name, profile], ...] with the active one first, or throws.
+  function parseProfileFile(text) {
+    let data;
+    try { data = JSON.parse(text.replace(/^\uFEFF/, "")); }
+    catch (e) { throw new Error("it is not valid JSON"); }
+    if (!data || !data.profiles || typeof data.profiles !== "object") {
+      throw new Error("it is not a profile file");
+    }
+    const entries = Object.entries(data.profiles).map(([rawName, p]) => {
+      const name = rawName.trim();
+      if (!name || name === "__proto__") throw new Error("a profile has no usable name");
+      if (!p || !Array.isArray(p.classes) || !p.classes.length) {
+        throw new Error(`"${name}" has no classes`);
+      }
+      if (p.classes.some(c => typeof c !== "string" || !c.trim() || /[\r\n]/.test(c))) {
+        throw new Error(`"${name}" has an empty or invalid class name`);
+      }
+      if (new Set(p.classes).size !== p.classes.length) {
+        throw new Error(`"${name}" lists the same class twice`);
+      }
+      const groups = Array.isArray(p.classGroup) ? p.classGroup : [];
+      return [name, {
+        classes: p.classes.slice(),
+        classGroup: p.classes.map((_, i) => String(groups[i] || "Custom")),
+        groupOrder: Array.isArray(p.groupOrder) ? p.groupOrder.filter(Boolean).map(String) : [],
+      }];
+    });
+    if (!entries.length) throw new Error("it contains no profiles");
+    const active = String(data.active || "").trim();
+    return entries.sort((a, b) => (b[0] === active) - (a[0] === active));
+  }
+
+  async function uploadProfile(file) {
+    if (!file) return;
+    let entries;
+    try { entries = parseProfileFile(await file.text()); }
+    catch (e) {
+      alert(`Could not upload "${file.name}": ${e.message}.`);
+      return;
+    }
+    if (state.classesLocked) {
+      setStatus("close images before uploading a profile");
+      return;
+    }
+    const has = name => Object.prototype.hasOwnProperty.call(state.profiles, name);
+    const same = (a, b) => JSON.stringify([a.classes, a.classGroup]) === JSON.stringify([b.classes, b.classGroup]);
+    const clashes = entries.filter(([n, p]) => has(n) && !same(state.profiles[n], p)).map(([n]) => n);
+    if (clashes.length && !confirm(
+      `Replace your existing profile(s) "${clashes.join('", "')}" with the uploaded version?\n\n` +
+      "If you already labelled images with the old list, use a new labels folder."
+    )) return;
+    entries.forEach(([n, p]) => { state.profiles[n] = p; });
+    const name = entries[0][0];
+    applyProfile(name);
+    $("classProfileName").value = "";
+    const ok = await persistProfiles();
+    if (ok) setStatus(`uploaded and loaded profile "${name}"`);
+  }
+
   function remapPolygonsAfterClassRemoval(removedIds) {
     const drop = new Set(removedIds);
     const oldToNew = new Map();
@@ -1534,6 +1614,13 @@
   $("saveProfileBtn").addEventListener("click", saveProfileAs);
   $("renameProfileBtn").addEventListener("click", renameProfile);
   $("deleteProfileBtn").addEventListener("click", deleteProfile);
+  $("downloadProfileBtn").addEventListener("click", downloadProfile);
+  $("uploadProfileBtn").addEventListener("click", () => $("profileFileInput").click());
+  $("profileFileInput").addEventListener("change", async (e) => {
+    const file = e.target.files[0];
+    e.target.value = "";   // so the same file can be picked again
+    await uploadProfile(file);
+  });
   $("classProfileName").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); saveProfileAs(); }
   });

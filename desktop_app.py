@@ -207,6 +207,8 @@ class MainWindow(QMainWindow):
             QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies
         )
         self.view.setPage(QWebEnginePage(self.profile, self))
+        # Qt drops downloads unless the app accepts them.
+        self.profile.downloadRequested.connect(self._on_download)
         # If the web renderer dies (usually out of memory after a very long
         # session) Qt leaves a blank white page. Reload and resume instead.
         self._renderer_restarts: list[float] = []
@@ -295,6 +297,16 @@ class MainWindow(QMainWindow):
         if "/train" in url:
             return "train"
         return "home"
+
+    def _on_download(self, item):
+        start = Path.home() / "Downloads" / item.downloadFileName()
+        path, _ = QFileDialog.getSaveFileName(self, "Save file", str(start))
+        if not path:
+            item.cancel()
+            return
+        item.setDownloadDirectory(str(Path(path).parent))
+        item.setDownloadFileName(Path(path).name)
+        item.accept()
 
     def _on_render_terminated(self, status, exit_code):
         now = time.time()
