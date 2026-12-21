@@ -207,6 +207,10 @@ class MainWindow(QMainWindow):
             QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies
         )
         self.view.setPage(QWebEnginePage(self.profile, self))
+        # If the web renderer dies (usually out of memory after a very long
+        # session) Qt leaves a blank white page. Reload and resume instead.
+        self._renderer_restarts: list[float] = []
+        self.view.page().renderProcessTerminated.connect(self._on_render_terminated)
 
         self.bridge = Bridge(self)
         self.channel = QWebChannel(self.view.page())
@@ -291,6 +295,24 @@ class MainWindow(QMainWindow):
         if "/train" in url:
             return "train"
         return "home"
+
+    def _on_render_terminated(self, status, exit_code):
+        now = time.time()
+        self._renderer_restarts = [t for t in self._renderer_restarts if now - t < 120]
+        if len(self._renderer_restarts) >= 3:
+            QMessageBox.critical(
+                self,
+                "Segri-Labs",
+                "The editor keeps crashing. Your labels are saved on disk. "
+                "Close and reopen Segri-Labs; if it repeats, close other "
+                "programs to free memory.",
+            )
+            return
+        self._renderer_restarts.append(now)
+        kind = self._page_kind()
+        target = "/annotate?resume=1" if kind == "annotate" else "/"
+        print(f"Web renderer terminated (status={status}, code={exit_code}); reloading {target}", flush=True)
+        QTimer.singleShot(400, lambda: self.view.setUrl(QUrl(BASE + target)))
 
     def _on_load_finished(self, ok):
         kind = self._page_kind()

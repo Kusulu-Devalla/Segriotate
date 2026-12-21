@@ -21,11 +21,14 @@ Usage (desktop):
 """
 
 import base64
+import gc
 import io
 import json
 import os
 import sys
 import threading
+import time
+import uuid
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -111,6 +114,60 @@ _click_models: dict = {}
 _click_lock = threading.Lock()
 _detect_models: dict = {}
 _detect_lock = threading.Lock()
+
+# One inference at a time. Flask runs every request in its own thread, and the
+# editor aborts the HTTP request when you move to another image -- but an abort
+# only drops the connection, the server thread keeps computing. Without this
+# lock, paging quickly stacked up several full-size decodes and several
+# concurrent predict() calls on the same (non-thread-safe) model, which is
+# what ran the machine out of memory after a few hundred images.
+_infer_lock = threading.Lock()
+_detect_ticket = 0
+_detect_ticket_lock = threading.Lock()
+_infer_count = 0
+
+# Longest image side sent to a model. Masks come back normalised (0-1), so
+# shrinking never changes the polygons -- it only cuts RAM and decode time.
+MAX_INFER_SIDE = int(getattr(config, "MAX_INFER_SIDE", 1920))
+
+
+class Superseded(Exception):
+    """A newer Auto-Detect request arrived while this one waited its turn."""
+
+
+def _next_detect_ticket() -> int:
+    global _detect_ticket
+    with _detect_ticket_lock:
+        _detect_ticket += 1
+        return _detect_ticket
+
+
+def _is_latest_detect(ticket: int) -> bool:
+    with _detect_ticket_lock:
+        return ticket == _detect_ticket
+
+
+def _release_memory(force: bool = False) -> None:
+    """Hand memory back after inference. Call while holding _infer_lock."""
+    global _infer_count
+    _infer_count += 1
+    if not force and _infer_count % 5:
+        return
+    gc.collect()
+    torch = sys.modules.get("torch")  # only if ultralytics already imported it
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    try:
+        mps = getattr(torch, "mps", None)
+        if mps is not None and torch.backends.mps.is_available():
+            mps.empty_cache()
+    except Exception:
+        pass
 
 _images_dir: Path | None = None
 _labels_dir: Path | None = None
@@ -213,8 +270,30 @@ def list_image_files() -> list[dict]:
     return files
 
 
+_stat_cache: dict[str, tuple[int, int, dict[int, int], set[int]]] = {}
+
+
 def _count_yolo_file(path: Path) -> tuple[dict[int, int], set[int]]:
-    """Return (masks_per_class, class ids present) for one YOLO .txt."""
+    """Return (masks_per_class, class ids present) for one YOLO .txt.
+
+    Cached by (mtime, size): the editor asks for folder stats after every
+    save, and re-reading every label file each time gets slow as the folder
+    grows.
+    """
+    try:
+        st = path.stat()
+    except OSError:
+        return {}, set()
+    key = str(path)
+    hit = _stat_cache.get(key)
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return dict(hit[2]), set(hit[3])
+    masks, present = _parse_yolo_file(path)
+    _stat_cache[key] = (st.st_mtime_ns, st.st_size, masks, present)
+    return dict(masks), set(present)
+
+
+def _parse_yolo_file(path: Path) -> tuple[dict[int, int], set[int]]:
     masks: dict[int, int] = {}
     present: set[int] = set()
     try:
@@ -656,7 +735,15 @@ def run_click_predict(kind: str, model, img, px: float, py: float, conf: float):
 def decode_image(img_b64: str) -> Image.Image:
     if "," in img_b64[:60]:
         img_b64 = img_b64.split(",", 1)[1]
-    return Image.open(io.BytesIO(base64.b64decode(img_b64))).convert("RGB")
+    img = Image.open(io.BytesIO(base64.b64decode(img_b64)))
+    if max(img.size) > MAX_INFER_SIDE:
+        # draft() lets the JPEG decoder shrink while decoding (much less RAM).
+        try:
+            img.draft("RGB", (MAX_INFER_SIDE, MAX_INFER_SIDE))
+        except Exception:
+            pass
+        img.thumbnail((MAX_INFER_SIDE, MAX_INFER_SIDE), Image.Resampling.BILINEAR)
+    return img.convert("RGB")
 
 
 def label_file(stem: str) -> Path:
@@ -670,6 +757,34 @@ def label_file(stem: str) -> Path:
     if path.parent != folder.resolve():
         raise ValueError("invalid label stem")
     return path
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write via a unique temp file, then swap it in.
+
+    On Windows os.replace() raises PermissionError when Defender, the search
+    indexer or a backup tool has the destination open for a moment -- that
+    happens now and then over hundreds of saves, so retry briefly.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        last: OSError | None = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as e:
+                last = e
+                time.sleep(0.05 * (attempt + 1))
+        assert last is not None
+        raise last
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 @app.route("/health")
@@ -1105,22 +1220,18 @@ def label():
     text = data.get("text", "")
     if not isinstance(text, str):
         return jsonify({"error": "text must be a string"}), 400
-    folder = effective_labels_dir()
-    folder.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".txt.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        _atomic_write_text(path, text)
+    except OSError as e:
+        return jsonify({"error": f"could not write {path.name}: {e}"}), 500
     return jsonify({"ok": True, "path": str(path)})
 
 
 @app.route("/detect", methods=["POST"])
 def detect():
     """Run the selected Auto-Detect model on one image, return all polygons."""
+    ticket = _next_detect_ticket()
     data = request.get_json(force=True)
-    try:
-        img = decode_image(data["image"])
-    except Exception as e:
-        return jsonify({"error": f"could not decode image: {e}"}), 400
 
     if not _boot["ready"]:
         return jsonify({"error": _boot["message"] or "Launching app. Please wait"}), 503
@@ -1135,14 +1246,28 @@ def detect():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    try:
-        if spec["kind"] == "sam":
-            objects = run_sam_grid_detect(model, img, conf)
-        else:
-            results = run_detect_predict(spec["kind"], model, img, conf)
-            objects = results_to_objects(results)
-    except Exception as e:
-        return jsonify({"error": f"inference failed: {e}"}), 500
+    with _infer_lock:
+        # While we waited, the user may already have moved on. The editor has
+        # dropped that request, so skip the work instead of burning CPU/RAM.
+        if not _is_latest_detect(ticket):
+            return jsonify({"error": "superseded", "superseded": True}), 409
+        try:
+            img = decode_image(data["image"])
+        except Exception as e:
+            return jsonify({"error": f"could not decode image: {e}"}), 400
+        try:
+            if spec["kind"] == "sam":
+                objects = run_sam_grid_detect(model, img, conf)
+            else:
+                results = run_detect_predict(spec["kind"], model, img, conf)
+                objects = results_to_objects(results)
+                del results
+        except Exception as e:
+            _release_memory(force=True)
+            return jsonify({"error": f"inference failed: {e}"}), 500
+        finally:
+            del img
+            _release_memory()
 
     return jsonify({
         "objects": objects,
@@ -1155,10 +1280,6 @@ def detect():
 def segment():
     """Point-prompted click fallback (.pt or .engine) for objects YOLO missed."""
     data = request.get_json(force=True)
-    try:
-        img = decode_image(data["image"])
-    except Exception as e:
-        return jsonify({"error": f"could not decode image: {e}"}), 400
 
     if not _boot["ready"]:
         return jsonify({"error": _boot["message"] or "Launching app. Please wait"}), 503
@@ -1171,21 +1292,34 @@ def segment():
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
-    x, y = float(data["x"]), float(data["y"])   # normalized 0-1
-    conf = float(data.get("conf", 0.4))
-    w, h = img.size
-    px, py = x * w, y * h
-
     try:
-        results = run_click_predict(spec["kind"], model, img, px, py, conf)
-    except Exception as e:
-        return jsonify({"error": f"inference failed: {e}"}), 500
+        x, y = float(data["x"]), float(data["y"])   # normalized 0-1
+        conf = float(data.get("conf", 0.4))
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "x and y (0-1) are required"}), 400
 
-    result = results[0] if results else None
-    if result is None or result.masks is None or len(result.masks) == 0:
-        return jsonify({"points": [], "model": key, "label": spec["label"]})
+    with _infer_lock:
+        try:
+            img = decode_image(data["image"])
+        except Exception as e:
+            return jsonify({"error": f"could not decode image: {e}"}), 400
+        w, h = img.size
+        px, py = x * w, y * h
+        try:
+            results = run_click_predict(spec["kind"], model, img, px, py, conf)
+            result = results[0] if results else None
+            if result is None or result.masks is None or len(result.masks) == 0:
+                polygon = []
+            else:
+                polygon = result.masks.xyn[0].tolist()
+            del results, result
+        except Exception as e:
+            _release_memory(force=True)
+            return jsonify({"error": f"inference failed: {e}"}), 500
+        finally:
+            del img
+            _release_memory()
 
-    polygon = result.masks.xyn[0].tolist()
     return jsonify({"points": polygon, "model": key, "label": spec["label"]})
 
 

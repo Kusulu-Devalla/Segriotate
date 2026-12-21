@@ -562,6 +562,7 @@
     folderStats: { masks: {}, images: {}, images_total: 0, images_labelled: 0 },
     savedImageMasks: {},         // class id -> mask count last loaded/saved for this image
     datasetDir: "",
+    folderKey: "",               // image folder path, used to remember the last position
     img: null,                  // HTMLImageElement, currently loaded
     imgW: 0, imgH: 0,
     polygons: [],                // [{classId, points:[[x,y]...] normalized}]
@@ -1752,7 +1753,7 @@
     }
   });
 
-  function applyServerFileList(files, dirLabel, alreadyConfirmed) {
+  function applyServerFileList(files, dirLabel, alreadyConfirmed, startIndex) {
     if (!alreadyConfirmed && !confirmClassesForAnnotation()) return;
     beginLoad();
     state.files = (files || []).map(f => ({
@@ -1760,7 +1761,9 @@
       stem: f.stem,
       url: (state.segmentServerUrl || "") + "/media/" + encodeURIComponent(f.name),
     }));
-    state.index = state.files.length ? 0 : -1;
+    state.folderKey = dirLabel || "";
+    const start = Number.isInteger(startIndex) ? startIndex : 0;
+    state.index = state.files.length ? Math.min(Math.max(0, start), state.files.length - 1) : -1;
     updateNavButtons();
     if (state.files.length) {
       dropzone.style.display = "none";
@@ -1890,6 +1893,10 @@
     return state.index >= 0 && state.files[state.index] ? state.files[state.index].stem : null;
   }
 
+  function currentFileName() {
+    return state.index >= 0 && state.files[state.index] ? state.files[state.index].name : "image";
+  }
+
   function isStale(gen, stem) {
     return gen !== state.loadGen || currentStem() !== stem;
   }
@@ -1916,34 +1923,129 @@
     const gen = state.loadGen;
     const stem = currentStem();
     if (stem == null) return;
-    await loadCurrentImage(gen, stem);
+    try {
+      await loadCurrentImage(gen, stem);
+    } catch (e) {
+      if (isStale(gen, stem)) return;
+      // Don't keep showing the previous image under this image's name: edits
+      // made on it would be saved into the wrong .txt.
+      clearTimeout(autoSaveTimer);
+      releaseImage(state.img);
+      revokeCurrentObjectUrl();
+      state.img = null; state.imgW = 0; state.imgH = 0; state.imgBase64 = null;
+      state.polygons = []; state.selectedPoly = -1; state.undoStack = [];
+      state.dirty = false;
+      draw(); updateHeader(); renderSidePanels(); updateSaveUi();
+      setStatus(`could not open ${currentFileName()} — press → to skip it`);
+      return;
+    }
     if (isStale(gen, stem)) return;
+    // Show the new image right away (empty of polygons) instead of waiting for
+    // label read / Auto-Detect, which can take seconds on a CPU-only machine.
+    clearTimeout(autoSaveTimer);
+    state.polygons = []; state.selectedPoly = -1; state.undoStack = [];
+    state.savedImageMasks = {}; state.dirty = false;
+    resetView();
+    draw(); updateHeader(); renderSidePanels(); updateSaveUi();
     await loadCurrentLabel(gen, stem);
     if (isStale(gen, stem)) return;
-    resetView();
     draw();
     updateHeader();
     renderSidePanels();
   }
 
+  let currentObjectUrl = null;
+
+  const POSITION_KEY = "segriotate.lastIndex";
+
+  function rememberPosition() {
+    if (!state.folderKey || state.index < 0) return;
+    try {
+      localStorage.setItem(POSITION_KEY, JSON.stringify({ dir: state.folderKey, index: state.index }));
+    } catch (e) { /* storage unavailable */ }
+  }
+
+  function savedPosition(dir) {
+    try {
+      const v = JSON.parse(localStorage.getItem(POSITION_KEY) || "null");
+      if (v && v.dir === dir && Number.isInteger(v.index)) return v.index;
+    } catch (e) { /* ignore */ }
+    return 0;
+  }
+
+  // The desktop shell reloads the editor with ?resume=1 if the web renderer
+  // ever dies; the server still knows the open folder, so pick up where we were.
+  async function resumeIfRequested() {
+    if (!/[?&]resume=1\b/.test(location.search)) return;
+    try {
+      const res = await fetch(state.segmentServerUrl + "/project/images");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.dir || !(data.files || []).length) return;
+      applyServerFileList(data.files, data.dir, true, savedPosition(data.dir));
+      setStatus("editor restarted — resumed at image " + (state.index + 1) + " of " + state.files.length);
+    } catch (e) { /* server not up */ }
+  }
+
+  function releaseImage(img) {
+    if (!img) return;
+    img.onload = img.onerror = null;
+    img.src = "";   // lets the browser drop the decoded bitmap right away
+  }
+
+  function revokeCurrentObjectUrl() {
+    if (currentObjectUrl) {
+      try { URL.revokeObjectURL(currentObjectUrl); } catch (e) { /* ignore */ }
+      currentObjectUrl = null;
+    }
+  }
+
+  function loadImageElement(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("image failed to load"));
+      img.src = url;
+    });
+  }
+
   async function loadCurrentImage(gen, stem) {
     const f = state.files[state.index];
     let url;
+    let madeUrl = null;
     if (f.handle) {
       const file = await f.handle.getFile();
-      url = URL.createObjectURL(file);
+      url = madeUrl = URL.createObjectURL(file);
     } else {
       url = f.url;
     }
-    const img = new Image();
-    await new Promise((resolve, reject) => {
-      img.onload = resolve; img.onerror = reject; img.src = url;
-    });
-    if (isStale(gen, stem)) return;
+    let img;
+    try {
+      try {
+        img = await loadImageElement(url);
+      } catch (e) {
+        if (isStale(gen, stem)) throw e;
+        await new Promise(r => setTimeout(r, 300));   // one retry for transient failures
+        img = await loadImageElement(url);
+      }
+    } catch (e) {
+      if (madeUrl) URL.revokeObjectURL(madeUrl);
+      throw e;
+    }
+    if (isStale(gen, stem)) {
+      releaseImage(img);
+      if (madeUrl) URL.revokeObjectURL(madeUrl);
+      return;
+    }
+    const prev = state.img;
+    revokeCurrentObjectUrl();
+    currentObjectUrl = madeUrl;
     state.img = img;
     state.imgW = img.naturalWidth;
     state.imgH = img.naturalHeight;
     state.imgBase64 = null; // lazily computed on first segment request for this image
+    if (prev && prev !== img) releaseImage(prev);
+    rememberPosition();
   }
 
   function parseYoloSeg(text) {
@@ -2059,6 +2161,12 @@
       }
       const data = await res.json();
       if (isStale(gen, stem)) return;
+      if (state.polygons.length || state.dirty) {
+        // The image is already on screen while detecting; don't overwrite
+        // polygons the user started drawing in the meantime.
+        setSegmentStatus("auto-detect result skipped — you already started editing this image");
+        return;
+      }
       const classId = clampClassId(state.activeClassId);
       state.polygons = (data.objects || []).map(o => makePoly(
         [classId],
@@ -2396,12 +2504,26 @@
     } catch (_) { /* server not up yet */ }
   }
 
+  // Longest side we upload to the model. Masks come back normalised (0-1), so
+  // shrinking changes nothing about the polygons. A 12 MP photo is ~48 MB as a
+  // canvas bitmap; sending it full size for every image is what used to pile up
+  // memory over a long session.
+  const MAX_UPLOAD_SIDE = 1920;
+
   function getImageBase64() {
     if (state.imgBase64) return state.imgBase64;
+    const k = Math.min(1, MAX_UPLOAD_SIDE / Math.max(state.imgW, state.imgH));
+    const w = Math.max(1, Math.round(state.imgW * k));
+    const h = Math.max(1, Math.round(state.imgH * k));
     const off = document.createElement("canvas");
-    off.width = state.imgW; off.height = state.imgH;
-    off.getContext("2d").drawImage(state.img, 0, 0, state.imgW, state.imgH);
-    state.imgBase64 = off.toDataURL("image/jpeg", 0.9);
+    off.width = w; off.height = h;
+    try {
+      off.getContext("2d").drawImage(state.img, 0, 0, w, h);
+      state.imgBase64 = off.toDataURL("image/jpeg", 0.88);
+    } finally {
+      // Chromium keeps a canvas' backing store until GC runs; free it now.
+      off.width = 0; off.height = 0;
+    }
     return state.imgBase64;
   }
 
@@ -2879,6 +3001,7 @@
   async function saveCurrentLabel(opts) {
     const auto = !!(opts && opts.auto);
     if (state.index < 0) return false;
+    if (!state.img) return false;   // image failed to load: never write labels for it
     if (auto && !state.dirty) return true;
     if (saving) {
       pendingSave = true;
@@ -2967,9 +3090,41 @@
     await loadCurrentImageAndLabel();
   }
 
+  // Holding an arrow key (or clicking Next quickly) used to start one full
+  // load + Auto-Detect per image passed. Now every request just moves a target
+  // index, and a single loop jumps straight to the latest target, so only the
+  // image you land on is loaded and sent to the model.
+  let navTarget = null;
+  let navRunning = false;
+
+  async function requestIndex(target) {
+    if (state.index < 0 || !state.files.length) return;
+    navTarget = Math.min(state.files.length - 1, Math.max(0, target));
+    if (navRunning) {
+      beginLoad();           // drop the in-flight image/detect; loop picks up the new target
+      return;
+    }
+    navRunning = true;
+    try {
+      while (navTarget !== null && navTarget !== state.index) {
+        const t = navTarget;
+        try {
+          await goToIndex(t);
+        } catch (e) {
+          setStatus("could not move to that image: " + (e && e.message ? e.message : e));
+        }
+        if (navTarget === t) navTarget = null;   // reached it (or save failed and we stayed)
+      }
+    } finally {
+      navRunning = false;
+      navTarget = null;
+    }
+  }
+
   async function navigate(delta) {
     if (state.index < 0) return;
-    await goToIndex(state.index + delta);
+    const base = navTarget !== null ? navTarget : state.index;
+    await requestIndex(base + delta);
   }
 
   async function jumpToTypedImage() {
@@ -2981,7 +3136,7 @@
       return;
     }
     const target = Math.min(n, state.files.length);
-    await goToIndex(target - 1);
+    await requestIndex(target - 1);
     progressInput.blur();
   }
 
@@ -3192,6 +3347,7 @@
     } catch (e) { /* server not up yet */ }
     await loadClickModelCatalog();
     await loadDetectModelCatalog();
+    await resumeIfRequested();
   }
   init();
   window.addEventListener("qtbridgeready", () => {

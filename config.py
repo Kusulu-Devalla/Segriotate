@@ -70,6 +70,12 @@ DATASET_DIR = PROJECT_ROOT / "dataset"                       # final train/val/t
 
 SERVER_PORT = 8765                                           # local UI + inference server
 
+# Longest image side (pixels) the editor sends to a model. Polygons come back
+# normalised, so this only affects speed and memory, not label accuracy.
+# 12 MP phone photos are ~48 MB each once decoded; 1920 keeps long annotation
+# sessions (hundreds of images) light. Raise it only if small fruit get missed.
+MAX_INFER_SIDE = 1920
+
 # TensorRT engines are built on the deployed machine from models/dot-pt/*.pt
 # into models/dot-engine/. Mac/PC without TensorRT skip this and keep using .pt.
 ENGINE_BATCH = 1          # live editor sends one image
