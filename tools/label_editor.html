@@ -504,6 +504,7 @@
     <div class="shortcut"><span>Insert vertex (add point)</span><kbd>dbl-click edge</kbd></div>
     <div class="shortcut"><span>Delete vertex</span><kbd>right-click vertex</kbd></div>
     <div class="shortcut"><span>Delete polygon</span><kbd>Del</kbd></div>
+    <div class="shortcut"><span>Hide masks (hover)</span><kbd>See Item</kbd></div>
     <div class="help-group-title">Classes &amp; save</div>
     <div class="shortcut"><span>Replace class 0–9</span><kbd>0…9</kbd></div>
     <div class="shortcut"><span>Add extra class</span><kbd>Shift+0…9</kbd></div>
@@ -556,7 +557,8 @@
     classes: [],                // ["class_0", ...]
     classGroup: [],              // parallel array: group label per class id
     groupOrder: ["Custom"],      // section names; Custom always kept
-    activeClassId: -1,            // -1: the user has not picked a class
+    activeClassId: 0,
+    peekMasks: false,        // true while the H button is hovered
     profiles: {},                // name -> {classes, classGroup, groupOrder}
     activeProfile: "",           // profile currently loaded in the panel
     profilesReady: false,        // true after the first load/seed so we don't POST empty
@@ -656,7 +658,8 @@
     state.classGroup = groupForId;
     state.groupOrder = groupOrder && groupOrder.length ? groupOrder.slice() : ["Custom"];
     uniqueGroups();
-    if (state.activeClassId >= state.classes.length) state.activeClassId = -1;
+    if (!state.classes.length) state.activeClassId = 0;
+    else if (state.activeClassId >= state.classes.length) state.activeClassId = 0;
     persistClasses();
     renderClassList();
     renderSidePanels();
@@ -713,7 +716,7 @@
 
   function getClassIds(poly) {
     if (!poly) return [];
-    if (Array.isArray(poly.classIds)) {
+    if (Array.isArray(poly.classIds) && poly.classIds.length) {
       return [...new Set(poly.classIds.map(Number))];
     }
     if (poly.classId !== undefined && poly.classId !== null) return [Number(poly.classId)];
@@ -721,9 +724,9 @@
   }
 
   function applyClassIds(poly, ids) {
-    const unique = [...new Set(ids.map(Number))].filter(id => id >= 0);
-    poly.classIds = unique;   // empty: no class yet, so not written to the label file
-    poly.classId = unique.length ? unique[0] : -1;
+    const unique = [...new Set(ids.map(Number))];
+    poly.classIds = unique.length ? unique : [0];
+    poly.classId = poly.classIds[0];
   }
 
   function makePoly(classIds, points) {
@@ -741,7 +744,7 @@
     return getClassIds(state.polygons[state.selectedPoly]).includes(id);
   }
 
-  function classColor(id) { return id >= 0 ? PALETTE[id % PALETTE.length] : "#b8bcc4"; }
+  function classColor(id) { return PALETTE[id % PALETTE.length]; }
 
   function keyLabelForId(id) {
     if (id >= 0 && id <= 9) return String(id);
@@ -1101,7 +1104,7 @@
         ? data.groupOrder
         : [];
       uniqueGroups();
-      if (state.activeClassId >= state.classes.length) state.activeClassId = -1;
+      if (state.classes.length && state.activeClassId >= state.classes.length) state.activeClassId = 0;
       return true;
     } catch (e) {
       return false;
@@ -1422,10 +1425,11 @@
         .filter(id => !drop.has(id))
         .map(id => oldToNew.get(id))
         .filter(id => id !== undefined);
-      applyClassIds(poly, mapped);
+      if (mapped.length) applyClassIds(poly, mapped);
+      else if (state.classes.length) applyClassIds(poly, [0]);
     });
     if (drop.has(state.activeClassId) || state.activeClassId >= state.classes.length) {
-      state.activeClassId = -1;
+      state.activeClassId = 0;
     } else if (oldToNew.has(state.activeClassId)) {
       state.activeClassId = oldToNew.get(state.activeClassId);
     }
@@ -2171,8 +2175,6 @@
     clearTimeout(autoSaveTimer);
     const f = state.files[state.index];
     state.polygons = [];
-    state.activeClassId = -1;   // every image starts with no class picked
-    renderClassList();
     state.selectedPoly = -1;
     state.undoStack = [];
     state.dirty = false;
@@ -2254,13 +2256,15 @@
         setSegmentStatus("auto-detect result skipped — you already started editing this image");
         return;
       }
+      const classId = clampClassId(state.activeClassId);
       state.polygons = (data.objects || []).map(o => makePoly(
-        [],
+        [classId],
         o.points.map(([x, y]) => [clamp01(x), clamp01(y)]),
       ));
       ensurePolygonSelected();
+      const name = classLabel(classId);
       setSegmentStatus(state.polygons.length
-        ? `${state.polygons.length} outline(s) via ${modelName} — no class yet. Select one and pick a class; outlines without a class are not saved.`
+        ? `${state.polygons.length} outline(s) via ${modelName} — class ${name}. Click a class to change.`
         : `no objects detected with ${modelName} — draw manually or use click-to-segment`);
     } catch (e) {
       if (isAbortError(e) || isStale(gen, stem)) return;
@@ -2324,7 +2328,7 @@
     const { x: ox, y: oy } = originXY();
     ctx.drawImage(state.img, ox, oy, state.imgW * s, state.imgH * s);
 
-    state.polygons.forEach((poly, idx) => drawPolygon(poly, idx === state.selectedPoly));
+    if (!state.peekMasks) state.polygons.forEach((poly, idx) => drawPolygon(poly, idx === state.selectedPoly));
 
     if (state.mode === "draw" && state.draft) {
       drawDraft();
@@ -2336,7 +2340,7 @@
   function drawPolygon(poly, selected) {
     if (poly.points.length < 2) return;
     const ids = getClassIds(poly);
-    const color = classColor(ids[0] ?? -1);
+    const color = classColor(ids[0] ?? 0);
     ctx.beginPath();
     poly.points.forEach(([nx, ny], i) => {
       const [x, y] = imgToCanvas(nx, ny);
@@ -2665,9 +2669,7 @@
       state.selectedPoly = state.polygons.length - 1;
       markDirty();
       draw(); renderSidePanels();
-      setSegmentStatus(state.activeClassId >= 0
-        ? `polygon added ✓ (${modelName}) — class ${classLabel(state.activeClassId)}. Click another class to replace, or Shift-click to add a second class.`
-        : `polygon added (${modelName}) — pick a class, or it will not be saved`);
+      setSegmentStatus(`polygon added ✓ (${modelName}) — class ${classLabel(state.activeClassId)}. Click another class to replace, or Shift-click to add a second class.`);
     } catch (e) {
       if (isAbortError(e) || isStale(gen, stem)) return;
       setSegmentStatus("server unreachable — run: python scripts/segment_server.py");
@@ -2937,7 +2939,7 @@
       state.polygons.push(makePoly([state.activeClassId], state.draft));
       state.selectedPoly = state.polygons.length - 1;
       markDirty();
-      setStatus(state.activeClassId >= 0 ? "polygon added" : "polygon added — pick a class, or it will not be saved");
+      setStatus("polygon added");
     } else {
       setStatus("need at least 3 points — cancelled");
     }
@@ -3309,6 +3311,7 @@
   }
 
   function renderSidePanels() {
+    state.peekMasks = false;   // the H button is rebuilt below, so drop any stuck hover
     if (!state.polygons.length) {
       polygonListEl.innerHTML = `<span style="color:var(--text-faint)">none — press N to draw one</span>`;
     } else {
@@ -3320,7 +3323,7 @@
           <div class="pi-top">
             <span class="pi-name">${getClassIds(p).map(id =>
               `<span style="color:${classColor(id)}">${escapeHtml(classLabel(id))}</span>`
-            ).join('<span style="color:var(--text-faint)"> + </span>') || "no class (not saved)"}</span>
+            ).join('<span style="color:var(--text-faint)"> + </span>')}</span>
             <span style="color:var(--text-faint)">#${idx}</span>
             <button type="button" class="pi-del" data-del-poly="${idx}" title="Delete this polygon">×</button>
           </div>
@@ -3379,6 +3382,7 @@
         <div style="font-size:11px; color:var(--text-faint); margin:0 0 10px 0; line-height:1.4;">Click to replace · Shift-click to add</div>
         vertices: ${p.points.length}<br><br>
         <button type="button" id="deletePolyBtn" class="danger" style="width:100%;">Delete this polygon</button>
+        <button type="button" id="peekMaskBtn" title="Hover to hide the masks and see the fruit" style="margin-top:6px; width:100%;">See Item</button>
         <div style="color:var(--text-faint); margin-top:8px; line-height:1.45;">
           Each row above is a separate mask. Chip × or Delete this polygon removes it.
         </div>
@@ -3397,6 +3401,13 @@
           removeClassFromSelected(parseInt(btn.getAttribute("data-remove-class"), 10));
         });
       });
+      const peekBtn = $("peekMaskBtn");
+      if (peekBtn) {
+        const peek = on => { if (state.peekMasks !== on) { state.peekMasks = on; draw(); } };
+        peekBtn.addEventListener("mouseenter", () => peek(true));
+        peekBtn.addEventListener("mouseleave", () => peek(false));
+        peekBtn.addEventListener("blur", () => peek(false));
+      }
       const deleteBtn = $("deletePolyBtn");
       if (deleteBtn) {
         deleteBtn.addEventListener("click", () => deletePolygon(state.selectedPoly));
