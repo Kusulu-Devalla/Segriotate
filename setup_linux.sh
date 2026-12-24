@@ -71,11 +71,24 @@ fetch() {   # url -> cached file; resumes a broken download
   echo "$out"
 }
 
+install_cusparselt() {   # NVIDIA library this PyTorch build needs
+  local v=0.6.2 name=cusparselt-local-tegra-repo-ubuntu2204-0.6.2 deb
+  say "Installing NVIDIA cuSPARSELt $v"
+  deb="$(fetch "https://developer.download.nvidia.com/compute/cusparselt/$v/local_installers/${name}_1.0-1_arm64.deb")"
+  sudo dpkg -i "$deb"
+  sudo cp /var/$name/cusparselt-*-keyring.gpg /usr/share/keyrings/
+  sudo apt-get update
+  sudo apt-get -y install libcusparselt0 libcusparselt-dev
+}
+
 jetson_r36_3() {   # JetPack 6.0, CUDA 12.2
   local torch_whl tv_whl
   python -m pip install "numpy>=1.26,<2"
   torch_whl="$(fetch https://developer.download.nvidia.com/compute/redist/jp/v60/pytorch/torch-2.4.0a0+f70bd71a48.nv24.06.15634931-cp310-cp310-linux_aarch64.whl)"
   python -m pip install "$torch_whl"
+  if grep -q libcusparseLt <<<"$(python -c 'import torch' 2>&1 || true)"; then
+    install_cusparselt
+  fi
   python -c 'import torch' || die "PyTorch installed but does not import (see above)"
   mkdir -p "$CACHE/r36.3"
   tv_whl="$(find "$CACHE/r36.3" -name 'torchvision-0.19*.whl' 2>/dev/null | head -1)"
