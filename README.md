@@ -107,6 +107,13 @@ python scripts/segment_server.py
 
 then open http://127.0.0.1:8765
 
+### Linux and Jetson
+
+```bash
+bash setup_linux.sh    # once per copy of the project
+./Segriotate.sh        # every time after
+```
+
 ## 2. Models — where they go and how to download them
 
 Git does **not** include weights (they are gitignored). On first launch the

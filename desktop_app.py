@@ -36,8 +36,8 @@ try:
         QMainWindow,
         QMessageBox,
     )
-except ImportError:
-    sys.exit("PyQt6 WebEngine is not installed. Run: pip install PyQt6 PyQt6-WebEngine")
+except ImportError as exc:
+    sys.exit(f"PyQt6 WebEngine failed to load: {exc}\nOn Linux run: bash setup_linux.sh")
 
 ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
