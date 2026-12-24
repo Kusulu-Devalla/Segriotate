@@ -8,8 +8,8 @@ Copies files (never moves) so the editor's folders stay intact. Writes:
     <out>/data.yaml
     <out>/split.csv
 
-Only images with at least one mask (a non-empty YOLO line) are copied.
-Empty .txt files (viewed but not annotated, or legacy leftovers) are skipped.
+Every image is copied. Images with no mask (missing or empty .txt) are kept as
+background samples and get an empty .txt in the dataset.
 
 Stratification assigns unclaimed images per class in id order so each
 class keeps roughly the requested train/val/test ratio.
@@ -272,12 +272,12 @@ def split_dataset(
         raise ValueError(f"no images found in {images_dir}")
 
     stem_classes, stem_masks, _empty_stems = parse_labels(labels_dir, set(stem_to_image.keys()))
-    skipped = set(stem_to_image.keys()) - set(stem_classes.keys())
+    background = set(stem_to_image.keys()) - set(stem_classes.keys())
     if not stem_classes:
         raise ValueError(
             "no annotated images — draw at least one mask before creating the dataset"
         )
-    assigned, per_class = assign_splits(stem_classes, None, train, val, seed)
+    assigned, per_class = assign_splits(stem_classes, background, train, val, seed)
 
     names = read_class_names(labels_dir)
     for cid in sorted({c for classes in stem_classes.values() for c in classes}):
@@ -290,9 +290,11 @@ def split_dataset(
     for stem, split_name in assigned.items():
         img_src = stem_to_image[stem]
         shutil.copy2(img_src, out_dir / "images" / split_name / img_src.name)
-        label_src = labels_dir / f"{stem}.txt"
-        if label_src.is_file():
-            shutil.copy2(label_src, out_dir / "labels" / split_name / label_src.name)
+        label_dst = out_dir / "labels" / split_name / f"{stem}.txt"
+        if stem in background:
+            label_dst.write_text("", encoding="utf-8")
+        else:
+            shutil.copy2(labels_dir / f"{stem}.txt", label_dst)
 
     for sidecar in ("classes.txt", "class_profile.txt"):
         src = labels_dir / sidecar
@@ -313,8 +315,7 @@ def split_dataset(
         "out": str(out_dir),
         "counts": counts,
         "labelled": len(stem_classes),
-        "skipped": len(skipped),
-        "background": len(skipped),
+        "background": len(background),
         "csv": str(csv_path),
         "yaml": str(yaml_path),
         "per_class": {

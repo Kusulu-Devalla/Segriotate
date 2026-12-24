@@ -433,7 +433,7 @@
 
     <details class="block collapsible">
       <summary class="section-title">Dataset</summary>
-      <div class="class-empty" style="padding:0 0 8px;">Copies only images that have at least one mask. Empty photos are skipped. Training is not run in this app.</div>
+      <div class="class-empty" style="padding:0 0 8px;">Copies all images. Images without a mask are included as background. Training is not run in this app.</div>
       <button id="chooseDatasetBtn" style="width:100%;">Choose folder…</button>
       <input type="text" id="datasetPathInput" placeholder="or paste a folder path" style="margin-top:6px;" title="Folder that will contain images/train, images/val, images/test">
       <div id="datasetDirHint" class="class-empty" style="padding:8px 0 0;">No folder chosen yet.</div>
@@ -1827,11 +1827,11 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       const c = data.counts || {};
-      const skipped = Number(data.skipped) || 0;
+      const background = Number(data.background) || 0;
       const msg = `train ${c.train || 0} · val ${c.val || 0} · test ${c.test || 0} → ${data.out}`;
       setDatasetStatus(
         msg
-        + (skipped ? `  (skipped ${skipped} with no masks)` : "")
+        + (background ? `  (includes ${background} with no masks)` : "")
         + (data.csv ? "  (index: split.csv)" : "")
       );
       setStatus(msg);
