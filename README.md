@@ -216,6 +216,16 @@ Name is set in `config.py` as `TRAIN_BASE_MODEL`.
 Jump to an image by clicking the number in the header, typing, and pressing
 Enter.
 
+### Show only one class
+
+Open **Class counts** and tick a class. Only its masks are shown, listed and
+editable, and Prev / Next (and ← →) stop only on images that have it (untick
+**Prev / Next only on these images** to step through every image). Only one
+class can be ticked at a time. **Show all classes** clears the filter.
+
+This is a view only: saving and exporting always keep every mask. Auto-Detect is
+paused while a class is ticked.
+
 ### Shortcuts
 
 | Action | Key |
@@ -325,6 +335,10 @@ back to `output/labels_auto/`. If you labelled in the live editor, copy or
 point it at `labels/<folder>_labels/` as needed.
 
 ## 6. Notes
+
+- **Memory:** models run in a separate process (`scripts/infer_worker.py`) that is
+  restarted every `INFER_RECYCLE_EVERY` images (see `config.py`), and at once if it runs out
+  of memory. In Task Manager / Activity Monitor you will see a second Python process.
 
 - If your existing model's masks are roughly 90%+ accurate, this saves most
   of the annotation time. If they are well under 70%, it is usually faster

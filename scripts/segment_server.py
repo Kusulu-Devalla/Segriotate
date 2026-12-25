@@ -20,9 +20,6 @@ Usage (desktop):
     python desktop_app.py
 """
 
-import base64
-import gc
-import io
 import json
 import os
 import sys
@@ -42,7 +39,6 @@ if str(_TRAIN_DIR) not in sys.path:
     sys.path.insert(0, str(_TRAIN_DIR))
 from flask import Flask, abort, jsonify, request, send_from_directory  # noqa: E402
 from flask_cors import CORS  # noqa: E402
-from PIL import Image  # noqa: E402
 
 from ensure_models import ensure_models  # noqa: E402
 from build_engines import ensure_engines  # noqa: E402
@@ -54,6 +50,7 @@ from job_manager import job_manager  # noqa: E402
 from model_registry import detect_devices, list_model_groups  # noqa: E402
 from app_paths import default_runs_dir  # noqa: E402
 import presets as train_presets  # noqa: E402
+from infer_client import InferError, InferWorker  # noqa: E402
 
 PORT = getattr(config, "SERVER_PORT", 8765)
 PT_DIR = config.PROJECT_ROOT / "models" / "dot-pt"
@@ -110,10 +107,6 @@ _boot = {
     "message": "Launching app. Please wait",
 }
 _boot_started = False
-_click_models: dict = {}
-_click_lock = threading.Lock()
-_detect_models: dict = {}
-_detect_lock = threading.Lock()
 
 # One inference at a time. Flask runs every request in its own thread, and the
 # editor aborts the HTTP request when you move to another image -- but an abort
@@ -124,15 +117,10 @@ _detect_lock = threading.Lock()
 _infer_lock = threading.Lock()
 _detect_ticket = 0
 _detect_ticket_lock = threading.Lock()
-_infer_count = 0
-
-# Longest image side sent to a model. Masks come back normalised (0-1), so
-# shrinking never changes the polygons -- it only cuts RAM and decode time.
-MAX_INFER_SIDE = int(getattr(config, "MAX_INFER_SIDE", 1920))
 
 
-class Superseded(Exception):
-    """A newer Auto-Detect request arrived while this one waited its turn."""
+# Models run in a child process that is restarted before it can exhaust memory.
+_worker = InferWorker()
 
 
 def _next_detect_ticket() -> int:
@@ -146,28 +134,6 @@ def _is_latest_detect(ticket: int) -> bool:
     with _detect_ticket_lock:
         return ticket == _detect_ticket
 
-
-def _release_memory(force: bool = False) -> None:
-    """Hand memory back after inference. Call while holding _infer_lock."""
-    global _infer_count
-    _infer_count += 1
-    if not force and _infer_count % 5:
-        return
-    gc.collect()
-    torch = sys.modules.get("torch")  # only if ultralytics already imported it
-    if torch is None:
-        return
-    try:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:
-        pass
-    try:
-        mps = getattr(torch, "mps", None)
-        if mps is not None and torch.backends.mps.is_available():
-            mps.empty_cache()
-    except Exception:
-        pass
 
 _images_dir: Path | None = None
 _labels_dir: Path | None = None
@@ -316,6 +282,24 @@ def _parse_yolo_file(path: Path) -> tuple[dict[int, int], set[int]]:
     return masks, present
 
 
+def images_with_classes(class_ids: set[int]) -> list[str]:
+    """Stems of the open folder's images that have a mask of any given class."""
+    folder = get_labels_dir()
+    if folder is None or not folder.is_dir():
+        return []
+    stems = [item["stem"] for item in list_image_files()]
+    if not stems:
+        stems = sorted(
+            p.stem for p in folder.glob("*.txt") if p.stem not in LABEL_SIDECAR_STEMS
+        )
+    found = []
+    for stem in stems:
+        path = folder / f"{stem}.txt"
+        if path.is_file() and _count_yolo_file(path)[1] & class_ids:
+            found.append(stem)
+    return found
+
+
 def label_stats() -> dict:
     """Mask and image counts per class for the open image folder's labels."""
     folder = get_labels_dir()
@@ -413,15 +397,6 @@ def write_label_sidecars(profile_name: str, class_names: list[str]) -> Path:
     return folder
 
 
-def remap_class(old_class_id: int):
-    """Same logic as scripts/02_generate_labels.py -- keep them in sync."""
-    if config.FORCE_CLASS_ID is not None:
-        return config.FORCE_CLASS_ID
-    if config.CLASS_MAP:
-        return config.CLASS_MAP.get(old_class_id)
-    return old_class_id
-
-
 def click_format_dir(fmt: str) -> Path:
     if fmt == "pt":
         return PT_DIR
@@ -463,43 +438,29 @@ def list_click_models(fmt: str) -> list[dict]:
     return items
 
 
-def get_click_model(fmt: str, stem: str):
-    """Lazy-load a click model from models/dot-pt or models/dot-engine."""
+DETECT_KINDS = {"yolo", "fastsam", "sam"}
+
+
+def resolve_model(task: str, fmt: str, stem: str) -> tuple[str, dict]:
+    """Check the requested weights exist. The worker process does the loading."""
     fmt = str(fmt or DEFAULT_CLICK_FORMAT).strip().lower()
     stem = Path(str(stem or "")).name
+    name = "click" if task == "click" else "detect"
     if fmt not in CLICK_FORMATS:
-        raise ValueError(f"unknown click format: {fmt}")
-    if not stem or stem in {".", ".."} or stem in CLICK_SKIP_STEMS:
-        raise ValueError("unknown click model")
-    path = (click_format_dir(fmt) / f"{stem}.{fmt}").resolve()
+        raise ValueError(f"unknown {name} format: {fmt}")
+    if not stem or stem in {".", ".."} or (task == "click" and stem in CLICK_SKIP_STEMS):
+        raise ValueError(f"unknown {name} model")
+    kind = click_kind(stem)
+    if task == "detect" and kind not in DETECT_KINDS:
+        raise ValueError(f"{stem} is not a full-image Auto-Detect model")
     folder = click_format_dir(fmt).resolve()
+    path = (folder / f"{stem}.{fmt}").resolve()
     if path.parent != folder:
-        raise ValueError("invalid click model path")
+        raise ValueError(f"invalid {name} model path")
     if not path.is_file():
         raise ValueError(f"model not found: {path}")
-    kind = click_kind(stem)
-    cache_key = f"{fmt}:{stem}"
-    spec = {"file": path.name, "kind": kind, "label": click_label(stem), "path": path}
-    with _click_lock:
-        if cache_key not in _click_models:
-            print(f"Loading {path} for click-fallback...")
-            from ultralytics import FastSAM, SAM, YOLO
-
-            path_str = str(path)
-            if kind == "fastsam":
-                _click_models[cache_key] = FastSAM(path_str)
-            elif kind == "sam":
-                _click_models[cache_key] = SAM(path_str)
-            else:
-                _click_models[cache_key] = YOLO(path_str)
-            print(f"{spec['label']} ({fmt}) loaded.")
-        return cache_key, _click_models[cache_key], spec
-
-
-DETECT_KINDS = {"yolo", "fastsam", "sam"}
-SAM_GRID_N = 8
-SAM_MIN_AREA = 0.0005
-SAM_DEDUPE_IOU = 0.5
+    spec = {"file": path.name, "kind": kind, "label": click_label(stem), "path": str(path)}
+    return f"{fmt}:{stem}", spec
 
 
 def list_detect_models(fmt: str) -> list[dict]:
@@ -522,228 +483,6 @@ def list_detect_models(fmt: str) -> list[dict]:
             "kind": kind,
         })
     return items
-
-
-def get_detect_model(fmt: str, stem: str):
-    """Lazy-load an Auto-Detect model from models/dot-pt or models/dot-engine."""
-    fmt = str(fmt or DEFAULT_CLICK_FORMAT).strip().lower()
-    stem = Path(str(stem or "")).name
-    if fmt not in CLICK_FORMATS:
-        raise ValueError(f"unknown detect format: {fmt}")
-    if not stem or stem in {".", ".."}:
-        raise ValueError("unknown detect model")
-    kind = click_kind(stem)
-    if kind not in DETECT_KINDS:
-        raise ValueError(f"{stem} is not a full-image Auto-Detect model")
-    path = (click_format_dir(fmt) / f"{stem}.{fmt}").resolve()
-    folder = click_format_dir(fmt).resolve()
-    if path.parent != folder:
-        raise ValueError("invalid detect model path")
-    if not path.is_file():
-        raise ValueError(f"model not found: {path}")
-    cache_key = f"{fmt}:{stem}"
-    spec = {"file": path.name, "kind": kind, "label": click_label(stem), "path": path}
-    with _detect_lock:
-        if cache_key not in _detect_models:
-            print(f"Loading {path} for Auto-Detect...")
-            from ultralytics import FastSAM, SAM, YOLO
-
-            path_str = str(path)
-            if kind == "fastsam":
-                _detect_models[cache_key] = FastSAM(path_str)
-            elif kind == "sam":
-                _detect_models[cache_key] = SAM(path_str)
-            else:
-                model = YOLO(path_str)
-                task = getattr(model, "task", None)
-                if task is not None and task != "segment":
-                    raise ValueError(
-                        f"{path.name} is a '{task}' model, not a segmentation model."
-                    )
-                _detect_models[cache_key] = model
-            print(f"{spec['label']} ({fmt}) loaded for Auto-Detect.")
-        return cache_key, _detect_models[cache_key], spec
-
-
-def results_to_objects(results) -> list[dict]:
-    """Convert Ultralytics masks to normalized polygon objects for the editor."""
-    objects = []
-    result = results[0] if results else None
-    if result is None or result.masks is None:
-        return objects
-    has_boxes = result.boxes is not None and result.boxes.cls is not None
-    for i, polygon in enumerate(result.masks.xyn):
-        if has_boxes and i < len(result.boxes.cls):
-            old_id = int(result.boxes.cls[i].item())
-        else:
-            old_id = 0
-        new_id = remap_class(old_id)
-        if new_id is None:
-            continue
-        pts = polygon.tolist()
-        if len(pts) < 3:
-            continue
-        objects.append({"classId": new_id, "points": pts})
-    return objects
-
-
-def _poly_area(pts: list) -> float:
-    """Shoelace area in normalized image coords (0–1)."""
-    if len(pts) < 3:
-        return 0.0
-    area = 0.0
-    n = len(pts)
-    for i in range(n):
-        x1, y1 = pts[i]
-        x2, y2 = pts[(i + 1) % n]
-        area += float(x1) * float(y2) - float(x2) * float(y1)
-    return abs(area) * 0.5
-
-
-def _poly_bbox(pts: list) -> tuple[float, float, float, float]:
-    xs = [float(p[0]) for p in pts]
-    ys = [float(p[1]) for p in pts]
-    return min(xs), min(ys), max(xs), max(ys)
-
-
-def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
-    ax0, ay0, ax1, ay1 = a
-    bx0, by0, bx1, by1 = b
-    ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-    ix1, iy1 = min(ax1, bx1), min(ay1, by1)
-    iw, ih = max(0.0, ix1 - ix0), max(0.0, iy1 - iy0)
-    inter = iw * ih
-    if inter <= 0:
-        return 0.0
-    area_a = max(0.0, ax1 - ax0) * max(0.0, ay1 - ay0)
-    area_b = max(0.0, bx1 - bx0) * max(0.0, by1 - by0)
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
-
-
-def _filter_tiny_polygons(objects: list[dict], min_area: float = SAM_MIN_AREA) -> list[dict]:
-    return [o for o in objects if _poly_area(o.get("points") or []) >= min_area]
-
-
-def _dedupe_polygon_objects(objects: list[dict], iou_thresh: float = SAM_DEDUPE_IOU) -> list[dict]:
-    """Keep larger polygons when bounding-box IoU exceeds the threshold."""
-    ranked = sorted(
-        objects,
-        key=lambda o: _poly_area(o.get("points") or []),
-        reverse=True,
-    )
-    kept: list[dict] = []
-    kept_boxes: list[tuple[float, float, float, float]] = []
-    for obj in ranked:
-        pts = obj.get("points") or []
-        if len(pts) < 3:
-            continue
-        box = _poly_bbox(pts)
-        if any(_bbox_iou(box, kb) > iou_thresh for kb in kept_boxes):
-            continue
-        kept.append(obj)
-        kept_boxes.append(box)
-    return kept
-
-
-def run_detect_predict(kind: str, model, img, conf: float):
-    """Full-image inference for Auto-Detect (no click prompt)."""
-    if kind == "fastsam":
-        return model(img, conf=conf, verbose=False)
-    return model.predict(img, conf=conf, verbose=False)
-
-
-def _sam_grid_points(w: float, h: float, n: int = SAM_GRID_N) -> list[tuple[float, float]]:
-    """Inset n×n grid of pixel coordinates across the image."""
-    points = []
-    for j in range(n):
-        for i in range(n):
-            px = w * (i + 0.5) / n
-            py = h * (j + 0.5) / n
-            points.append((px, py))
-    return points
-
-
-def run_sam_grid_detect(model, img, conf: float) -> list[dict]:
-    """Full-image Auto-Detect for MobileSAM/SAM via an 8×8 positive-point grid."""
-    import numpy as np
-
-    source = np.asarray(img)
-    h, w = int(source.shape[0]), int(source.shape[1])
-    grid = _sam_grid_points(float(w), float(h))
-
-    objects: list[dict] = []
-    # Try one batched call with independent single-point prompts.
-    try:
-        pts = [[[float(x), float(y)]] for x, y in grid]
-        labs = [[1] for _ in grid]
-        results = model.predict(source, points=pts, labels=labs, verbose=False)
-        objects = results_to_objects(results)
-    except Exception:
-        objects = []
-
-    # MobileSAM often treats multi-point prompts as one object — fall back to
-    # one click per grid cell so each fruit can become its own mask.
-    if len(objects) < 2:
-        objects = []
-        for px, py in grid:
-            try:
-                results = run_click_predict("sam", model, img, px, py, conf)
-            except Exception:
-                continue
-            objects.extend(results_to_objects(results))
-
-    return _dedupe_polygon_objects(_filter_tiny_polygons(objects))
-
-
-def _has_mask(results) -> bool:
-    result = results[0] if results else None
-    return result is not None and result.masks is not None and len(result.masks) > 0
-
-
-def run_click_predict(kind: str, model, img, px: float, py: float, conf: float):
-    """Point-prompt inference. MobileSAM/SAM want a flat [x, y] for one click."""
-    if kind == "fastsam":
-        return model(img, points=[[px, py]], labels=[1], conf=conf, verbose=False)
-
-    import numpy as np
-
-    source = np.asarray(img)
-    x, y = float(px), float(py)
-    attempts = (
-        {"points": [x, y], "labels": [1]},
-        {"points": [[x, y]], "labels": [1]},
-        {"points": [[[x, y]]], "labels": [[1]]},
-    )
-    last = None
-    last_err = None
-    for kwargs in attempts:
-        try:
-            last = model.predict(source, verbose=False, **kwargs)
-        except Exception as e:
-            last_err = e
-            continue
-        if _has_mask(last):
-            return last
-    if last is not None:
-        return last
-    if last_err is not None:
-        raise last_err
-    return last
-
-
-def decode_image(img_b64: str) -> Image.Image:
-    if "," in img_b64[:60]:
-        img_b64 = img_b64.split(",", 1)[1]
-    img = Image.open(io.BytesIO(base64.b64decode(img_b64)))
-    if max(img.size) > MAX_INFER_SIDE:
-        # draft() lets the JPEG decoder shrink while decoding (much less RAM).
-        try:
-            img.draft("RGB", (MAX_INFER_SIDE, MAX_INFER_SIDE))
-        except Exception:
-            pass
-        img.thumbnail((MAX_INFER_SIDE, MAX_INFER_SIDE), Image.Resampling.BILINEAR)
-    return img.convert("RGB")
 
 
 def label_file(stem: str) -> Path:
@@ -797,10 +536,10 @@ def health():
         "error": _boot["fatal"],
         "detect_models_pt": list_detect_models("pt"),
         "detect_models_engine": list_detect_models("engine"),
-        "detect_models_loaded": sorted(_detect_models),
+        "detect_models_loaded": _worker.loaded("detect"),
         "click_models_pt": list_click_models("pt"),
         "click_models_engine": list_click_models("engine"),
-        "click_models_loaded": sorted(_click_models),
+        "click_models_loaded": _worker.loaded("click"),
         "label_dir": str(effective_labels_dir()),
         "labels_dir_set": get_labels_dir() is not None,
         "images_dir": str(get_images_dir()) if get_images_dir() else None,
@@ -1197,6 +936,14 @@ def project_label_stats():
     return jsonify(label_stats())
 
 
+@app.route("/project/class-images", methods=["GET", "OPTIONS"])
+def project_class_images():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    ids = {int(t) for t in request.args.get("ids", "").split(",") if t.strip().isdecimal()}
+    return jsonify({"ok": True, "stems": images_with_classes(ids)})
+
+
 @app.route("/label", methods=["GET", "POST", "PUT", "OPTIONS"])
 def label():
     """Read or write a YOLO .txt in labels/. OPTIONS is required for browser CORS."""
@@ -1239,7 +986,8 @@ def detect():
     conf = float(data.get("conf", config.MIN_CONFIDENCE))
 
     try:
-        key, model, spec = get_detect_model(
+        key, spec = resolve_model(
+            "detect",
             data.get("format", DEFAULT_CLICK_FORMAT),
             data.get("model", ""),
         )
@@ -1252,22 +1000,9 @@ def detect():
         if not _is_latest_detect(ticket):
             return jsonify({"error": "superseded", "superseded": True}), 409
         try:
-            img = decode_image(data["image"])
-        except Exception as e:
-            return jsonify({"error": f"could not decode image: {e}"}), 400
-        try:
-            if spec["kind"] == "sam":
-                objects = run_sam_grid_detect(model, img, conf)
-            else:
-                results = run_detect_predict(spec["kind"], model, img, conf)
-                objects = results_to_objects(results)
-                del results
-        except Exception as e:
-            _release_memory(force=True)
-            return jsonify({"error": f"inference failed: {e}"}), 500
-        finally:
-            del img
-            _release_memory()
+            objects = _worker.run("detect", spec, image=data["image"], conf=conf)["objects"]
+        except InferError as e:
+            return jsonify({"error": str(e)}), e.status
 
     return jsonify({
         "objects": objects,
@@ -1285,7 +1020,8 @@ def segment():
         return jsonify({"error": _boot["message"] or "Launching app. Please wait"}), 503
 
     try:
-        key, model, spec = get_click_model(
+        key, spec = resolve_model(
+            "click",
             data.get("format", DEFAULT_CLICK_FORMAT),
             data.get("model", ""),
         )
@@ -1300,25 +1036,9 @@ def segment():
 
     with _infer_lock:
         try:
-            img = decode_image(data["image"])
-        except Exception as e:
-            return jsonify({"error": f"could not decode image: {e}"}), 400
-        w, h = img.size
-        px, py = x * w, y * h
-        try:
-            results = run_click_predict(spec["kind"], model, img, px, py, conf)
-            result = results[0] if results else None
-            if result is None or result.masks is None or len(result.masks) == 0:
-                polygon = []
-            else:
-                polygon = result.masks.xyn[0].tolist()
-            del results, result
-        except Exception as e:
-            _release_memory(force=True)
-            return jsonify({"error": f"inference failed: {e}"}), 500
-        finally:
-            del img
-            _release_memory()
+            polygon = _worker.run("click", spec, image=data["image"], x=x, y=y, conf=conf)["points"]
+        except InferError as e:
+            return jsonify({"error": str(e)}), e.status
 
     return jsonify({"points": polygon, "model": key, "label": spec["label"]})
 

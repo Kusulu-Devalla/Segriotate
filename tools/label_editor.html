@@ -248,7 +248,7 @@
   .polygon-item .pi-verts { color: var(--text-faint); font-family: var(--mono); font-size: 10.5px; margin-top: 2px; }
 
   .class-counts-head, .class-counts-row {
-    display: grid; grid-template-columns: minmax(0, 1fr) 2.8em 3.2em 3.2em;
+    display: grid; grid-template-columns: minmax(0, 1fr) 2.2em 3em 2.8em;
     gap: 6px; align-items: center; font-size: 11.5px;
   }
   .class-counts-head {
@@ -280,6 +280,20 @@
     color: var(--text-faint); font-weight: 700; margin: 8px 0 2px 4px;
   }
   .class-counts-group:first-child { margin-top: 0; }
+  label.class-counts-row { cursor: pointer; }
+  label.class-counts-row:hover { background: rgba(255,255,255,0.05); }
+  .class-counts-row .cc-pick { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .class-counts-row .cc-pick input { margin: 0; flex: none; cursor: pointer; }
+  .class-counts-row.cc-ticked { background: rgba(255,255,255,0.09); color: #fff; }
+  .class-counts-row.cc-dim { opacity: 0.65; }
+  .class-filter-bar {
+    margin: 8px 4px 0; padding: 8px; border: 1px solid #2e333d; border-radius: 6px;
+    font-size: 11px; color: var(--text-dim); line-height: 1.5;
+  }
+  .class-filter-bar[hidden] { display: none; }
+  .class-filter-bar label { display: flex; align-items: center; gap: 6px; cursor: pointer; margin: 4px 0 6px; }
+  .class-filter-bar input { margin: 0; }
+  .class-filter-bar button { width: 100%; }
   .split-pct .hint {
     font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em;
     color: var(--text-faint); font-weight: 700; margin: 0 0 4px 0;
@@ -429,6 +443,13 @@
       <div id="classCountsBody"></div>
       <div id="classCountsSummary" class="class-counts-summary">Open images to count masks per class.</div>
       <div id="classCountsAnalytics" class="class-counts-analytics" hidden></div>
+      <div id="classFilterBar" class="class-filter-bar" hidden>
+        <div id="classFilterInfo"></div>
+        <label title="Prev / Next and the arrow keys skip images that do not have the ticked class">
+          <input type="checkbox" id="classFilterNav" checked> Prev / Next only on these images
+        </label>
+        <button type="button" id="classFilterClearBtn">Show all classes</button>
+      </div>
     </details>
 
     <details class="block collapsible">
@@ -506,6 +527,7 @@
     <div class="shortcut"><span>Delete polygon</span><kbd>Del</kbd></div>
     <div class="shortcut"><span>Hide masks (hover)</span><kbd>See Item</kbd></div>
     <div class="help-group-title">Classes &amp; save</div>
+    <div class="shortcut"><span>Show only one class</span><kbd>tick in Class counts</kbd></div>
     <div class="shortcut"><span>Replace class 0–9</span><kbd>0…9</kbd></div>
     <div class="shortcut"><span>Add extra class</span><kbd>Shift+0…9</kbd></div>
     <div class="shortcut"><span>Save</span><kbd>S</kbd></div>
@@ -558,6 +580,9 @@
     classGroup: [],              // parallel array: group label per class id
     groupOrder: ["Custom"],      // section names; Custom always kept
     activeClassId: 0,
+    viewClasses: new Set(),   // ticked in Class counts; empty = show everything. View only, never saved
+    viewStems: null,          // stems of images that have a ticked class (null = not known)
+    viewNavOnly: true,        // Prev/Next skip images without a ticked class
     peekMasks: false,        // true while the H button is hovered
     profiles: {},                // name -> {classes, classGroup, groupOrder}
     activeProfile: "",           // profile currently loaded in the panel
@@ -654,6 +679,7 @@
   }
 
   function applyTaxonomy(classes, groupForId, groupOrder) {
+    clearClassFilter();
     state.classes = classes;
     state.classGroup = groupForId;
     state.groupOrder = groupOrder && groupOrder.length ? groupOrder.slice() : ["Custom"];
@@ -938,6 +964,7 @@
     extraIds.sort((a, b) => a - b);
 
     body.innerHTML = "";
+    renderFilterBar();
     if (analytics) {
       analytics.hidden = true;
       analytics.innerHTML = "";
@@ -955,8 +982,10 @@
       const here = live[id] || 0;
       const all = folderMasks[id] || 0;
       const imgN = folderImages[id] || 0;
-      const row = document.createElement("div");
-      row.className = "class-counts-row" + (here === 0 && all === 0 && imgN === 0 ? " cc-zero" : "");
+      const row = document.createElement("label");
+      const ticked = state.viewClasses.has(id);
+      row.className = "class-counts-row" + (here === 0 && all === 0 && imgN === 0 ? " cc-zero" : "")
+        + (ticked ? " cc-ticked" : isFiltering() ? " cc-dim" : "");
       const imgCount = state.index >= 0 ? String(here) : "—";
       const folderCount = state.files.length ? String(all) : "—";
       const sampleCount = state.files.length ? String(imgN) : "—";
@@ -964,11 +993,19 @@
         ? `${here} masks on this image · ${all} masks in folder · ${imgN} image${imgN === 1 ? "" : "s"} with this class`
         : "Open images to count the whole folder";
       row.innerHTML = `
-        <span class="cc-name">${escapeHtml(name)}</span>
+        <span class="cc-pick">
+          <input type="checkbox"${ticked ? " checked" : ""} aria-label="Show only ${escapeHtml(name)}">
+          <span class="class-swatch" style="background:${classColor(id)}"></span>
+          <span class="cc-name" title="${escapeHtml(name)}">${escapeHtml(name)}</span>
+        </span>
         <span class="cc-num${here ? " cc-here" : ""}">${imgCount}</span>
         <span class="cc-num">${folderCount}</span>
         <span class="cc-num">${sampleCount}</span>
       `;
+      row.querySelector("input").addEventListener("change", (e) => {
+        e.target.blur();   // otherwise the checkbox keeps the arrow keys
+        setClassTicked(id, e.target.checked);
+      });
       body.appendChild(row);
     };
 
@@ -1005,7 +1042,11 @@
       summary.textContent = "Open images to count masks per class for the folder.";
     } else {
       summary.textContent = `${liveTotal} mask${liveTotal === 1 ? "" : "s"} on this image · ${folderTotal} in folder (${labelled} / ${total} images labelled)`;
-      if (analytics && sampleIds.length) {
+      if (isFiltering()) {
+        const sum = (obj) => [...state.viewClasses].reduce((a, id) => a + (obj[id] || 0), 0);
+        const here = sum(live), all = sum(folderMasks);
+        summary.textContent = `Ticked: ${here} mask${here === 1 ? "" : "s"} on this image · ${all} in folder`;
+      } else if (analytics && sampleIds.length) {
         const st = classSampleAnalytics(sampleIds, folderImages);
         if (st) {
           analytics.hidden = false;
@@ -1021,6 +1062,132 @@
       }
     }
   }
+
+  // ---------------------------------------------------------------------
+  // Class view filter (tick boxes in Class counts). It only changes what is
+  // shown and clickable; saving always writes every mask.
+  // ---------------------------------------------------------------------
+
+  function isFiltering() { return state.viewClasses.size > 0; }
+
+  function isPolyVisible(poly) {
+    return !isFiltering() || getClassIds(poly).some(id => state.viewClasses.has(id));
+  }
+
+  // A mask the filter hides must not stay selected, or Delete / class keys
+  // would change something the user cannot see.
+  function dropHiddenSelection() {
+    const p = state.polygons[state.selectedPoly];
+    if (p && !isPolyVisible(p)) state.selectedPoly = -1;
+  }
+
+  // A mask the user just made is always shown: tick its class if needed.
+  function revealClass(id) {
+    if (!isFiltering() || state.viewClasses.has(id)) return;
+    state.viewClasses.clear();
+    state.viewClasses.add(id);
+    refreshViewStems();
+  }
+
+  function clearClassFilter() {
+    state.viewClasses.clear();
+    state.viewStems = null;
+    viewStemsGen++;
+  }
+
+  let viewStemsGen = 0;
+  let viewStemsPromise = Promise.resolve();
+
+  function refreshViewStems() {
+    const gen = ++viewStemsGen;
+    if (!isFiltering()) {
+      state.viewStems = null;
+      viewStemsPromise = Promise.resolve();
+      return viewStemsPromise;
+    }
+    const ids = [...state.viewClasses].join(",");
+    viewStemsPromise = (async () => {
+      let stems = null;
+      try {
+        const res = await fetch(state.segmentServerUrl + "/project/class-images?" + new URLSearchParams({ ids }));
+        if (res.ok) stems = new Set((await res.json()).stems || []);
+      } catch (e) { /* server unreachable: navigate through everything */ }
+      if (gen !== viewStemsGen) return;
+      state.viewStems = stems;
+      refreshCountDisplay();
+    })();
+    return viewStemsPromise;
+  }
+
+  // Does image i have a ticked class? The open image is judged by what is on
+  // screen, which may not be saved yet.
+  function imageMatches(i) {
+    if (i === state.index) return state.polygons.some(isPolyVisible);
+    return !!state.viewStems && state.viewStems.has(state.files[i].stem);
+  }
+
+  // Next matching index from `from` in direction `dir`, or -1.
+  function nextMatch(from, dir) {
+    for (let i = from + dir; i >= 0 && i < state.files.length; i += dir) {
+      if (state.viewStems.has(state.files[i].stem)) return i;
+    }
+    return -1;
+  }
+
+  function applyViewChange() {
+    dropHiddenSelection();
+    renderSidePanels();
+    draw();
+  }
+
+  async function setClassTicked(id, on) {
+    state.viewClasses.clear();   // one class at a time
+    if (on) state.viewClasses.add(id);
+    state.viewStems = null;
+    if (state.mode === "draw") { state.mode = "idle"; state.draft = null; state.draftCursor = null; }
+    applyViewChange();
+    await refreshViewStems();
+    // Nothing to see on this image: go to the nearest one that has the class.
+    if (!on || !state.viewNavOnly || !state.viewStems || state.index < 0) return;
+    if (state.polygons.some(isPolyVisible)) return;
+    let target = nextMatch(state.index, 1);
+    if (target < 0) target = nextMatch(state.index, -1);
+    if (target >= 0) await requestIndex(target);
+    else setStatus("no image in this folder has the ticked class yet");
+  }
+
+  function renderFilterBar() {
+    const bar = $("classFilterBar");
+    if (!bar) return;
+    bar.hidden = !isFiltering();
+    if (bar.hidden) return;
+    const names = [...state.viewClasses].sort((a, b) => a - b).map(classLabel).join(", ");
+    let where = "";
+    if (state.viewStems && state.files.length) {
+      let total = 0, position = 0;
+      for (let i = 0; i < state.files.length; i++) {
+        if (!imageMatches(i)) continue;
+        total++;
+        if (i === state.index) position = total;
+      }
+      where = position
+        ? `image ${position} of ${total} with this class`
+        : `${total} image${total === 1 ? "" : "s"} with this class (not this one)`;
+    }
+    $("classFilterInfo").innerHTML =
+      `Showing only <b>${escapeHtml(names)}</b>${where ? "<br>" + where : ""}`;
+  }
+
+  $("classFilterClearBtn").addEventListener("click", () => {
+    clearClassFilter();
+    applyViewChange();
+    setStatus("showing all classes");
+  });
+
+  $("classFilterNav").addEventListener("change", (e) => {
+    state.viewNavOnly = e.target.checked;
+    e.target.blur();   // otherwise the checkbox keeps the arrow keys
+  });
 
   function commitLiveCountsToFolderStats() {
     const labelled = Math.max(
@@ -1070,6 +1237,7 @@
       if (gen !== folderStatsGen) return;
     }
     refreshCountDisplay();
+    if (isFiltering()) refreshViewStems();
   }
 
   function currentTaxonomy() {
@@ -1414,6 +1582,7 @@
   }
 
   function remapPolygonsAfterClassRemoval(removedIds) {
+    clearClassFilter();
     const drop = new Set(removedIds);
     const oldToNew = new Map();
     let next = 0;
@@ -1845,6 +2014,7 @@
   function applyServerFileList(files, dirLabel, alreadyConfirmed, startIndex) {
     if (!alreadyConfirmed && !confirmClassesForAnnotation()) return;
     beginLoad();
+    clearClassFilter();
     state.files = (files || []).map(f => ({
       name: f.name,
       stem: f.stem,
@@ -1901,6 +2071,7 @@
         if (!data || !data.ok) return;
         setLabelsDir(data.dir);
         if (state.index >= 0) await loadCurrentLabel(state.loadGen, currentStem());
+        scheduleFolderStats();
       } catch (e) {
         setStatus("could not set labels folder: " + (e.message || e));
       }
@@ -1932,6 +2103,7 @@
     }
     files.sort((a, b) => a.name.localeCompare(b.name));
     beginLoad();
+    clearClassFilter();
     state.files = files;
     state.index = files.length ? 0 : -1;
     updateNavButtons();
@@ -1952,6 +2124,7 @@
     });
     fl.sort((a, b) => a.name.localeCompare(b.name));
     beginLoad();
+    clearClassFilter();
     state.files = fl.map(f => ({ name: f.name, stem: f.name.replace(/\.[^.]+$/, ""), file: f, url: URL.createObjectURL(f) }));
     state.index = state.files.length ? 0 : -1;
     updateNavButtons();
@@ -2166,8 +2339,9 @@
       state.selectedPoly = -1;
       return;
     }
-    if (state.selectedPoly < 0 || state.selectedPoly >= state.polygons.length) {
-      state.selectedPoly = 0;
+    if (state.selectedPoly < 0 || state.selectedPoly >= state.polygons.length
+        || !isPolyVisible(state.polygons[state.selectedPoly])) {
+      state.selectedPoly = state.polygons.findIndex(isPolyVisible);
     }
   }
 
@@ -2207,11 +2381,12 @@
     if (hasLabels) {
       state.polygons = parseYoloSeg(text);
       state.savedImageMasks = masksFromPolygons();
-    } else if (state.autoDetect) {
+    } else if (state.autoDetect && !isFiltering()) {
       state.savedImageMasks = {};
       await autoDetectCurrentImage(gen, stem);
     } else {
       state.savedImageMasks = {};
+      if (state.autoDetect) setSegmentStatus("Auto-Detect is paused while a class is ticked in Class counts");
     }
     if (isStale(gen, stem)) return;
     if (!hasLabels) markDirty();
@@ -2328,7 +2503,9 @@
     const { x: ox, y: oy } = originXY();
     ctx.drawImage(state.img, ox, oy, state.imgW * s, state.imgH * s);
 
-    if (!state.peekMasks) state.polygons.forEach((poly, idx) => drawPolygon(poly, idx === state.selectedPoly));
+    if (!state.peekMasks) state.polygons.forEach((poly, idx) => {
+      if (isPolyVisible(poly)) drawPolygon(poly, idx === state.selectedPoly);
+    });
 
     if (state.mode === "draw" && state.draft) {
       drawDraft();
@@ -2411,6 +2588,7 @@
   function findVertexAt(px, py) {
     for (let pi = state.polygons.length - 1; pi >= 0; pi--) {
       const poly = state.polygons[pi];
+      if (!isPolyVisible(poly)) continue;
       for (let vi = 0; vi < poly.points.length; vi++) {
         const [x, y] = imgToCanvas(poly.points[vi][0], poly.points[vi][1]);
         if (Math.hypot(x - px, y - py) <= VERTEX_HIT_R) return { pi, vi };
@@ -2422,6 +2600,7 @@
   function findEdgeAt(px, py) {
     for (let pi = state.polygons.length - 1; pi >= 0; pi--) {
       const poly = state.polygons[pi];
+      if (!isPolyVisible(poly)) continue;
       const n = poly.points.length;
       for (let vi = 0; vi < n; vi++) {
         const [x1, y1] = imgToCanvas(...poly.points[vi]);
@@ -2456,7 +2635,7 @@
 
   function findPolygonAt(px, py) {
     for (let pi = state.polygons.length - 1; pi >= 0; pi--) {
-      if (pointInPolygon(px, py, state.polygons[pi])) return pi;
+      if (isPolyVisible(state.polygons[pi]) && pointInPolygon(px, py, state.polygons[pi])) return pi;
     }
     return -1;
   }
@@ -2666,6 +2845,7 @@
         [state.activeClassId],
         data.points.map(([x, y]) => [clamp01(x), clamp01(y)]),
       ));
+      revealClass(state.activeClassId);
       state.selectedPoly = state.polygons.length - 1;
       markDirty();
       draw(); renderSidePanels();
@@ -2825,6 +3005,12 @@
     }
 
     const pi = findPolygonAt(px, py);
+    if (pi === -1 && state.polygons.some(p => !isPolyVisible(p) && pointInPolygon(px, py, p))) {
+      state.selectedPoly = -1;
+      draw(); renderSidePanels();
+      setStatus("a mask of an unticked class is here — untick the filter to edit it");
+      return;
+    }
     if (pi === -1 && state.clickToSegment) {
       const [nx, ny] = canvasToImg(px, py);
       segmentAtClick(clamp01(nx), clamp01(ny));
@@ -2937,6 +3123,7 @@
       }
       pushUndo();
       state.polygons.push(makePoly([state.activeClassId], state.draft));
+      revealClass(state.activeClassId);
       state.selectedPoly = state.polygons.length - 1;
       markDirty();
       setStatus("polygon added");
@@ -3212,6 +3399,18 @@
 
   async function navigate(delta) {
     if (state.index < 0) return;
+    if (isFiltering() && state.viewNavOnly) {
+      await viewStemsPromise;
+      if (state.viewStems) {
+        const target = nextMatch(navTarget !== null ? navTarget : state.index, delta);
+        if (target < 0) {
+          setStatus(`no ${delta > 0 ? "later" : "earlier"} image has the ticked class`);
+          return;
+        }
+        await requestIndex(target);
+        return;
+      }
+    }
     const base = navTarget !== null ? navTarget : state.index;
     await requestIndex(base + delta);
   }
@@ -3312,11 +3511,15 @@
 
   function renderSidePanels() {
     state.peekMasks = false;   // the H button is rebuilt below, so drop any stuck hover
-    if (!state.polygons.length) {
+    dropHiddenSelection();
+    if (state.polygons.length && !state.polygons.some(isPolyVisible)) {
+      polygonListEl.innerHTML = `<span style="color:var(--text-faint)">no masks of the ticked class on this image</span>`;
+    } else if (!state.polygons.length) {
       polygonListEl.innerHTML = `<span style="color:var(--text-faint)">none — press N to draw one</span>`;
     } else {
       polygonListEl.innerHTML = "";
       state.polygons.forEach((p, idx) => {
+        if (!isPolyVisible(p)) return;
         const div = document.createElement("div");
         div.className = "polygon-item" + (idx === state.selectedPoly ? " selected" : "");
         div.innerHTML = `

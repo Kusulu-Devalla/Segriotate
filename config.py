@@ -75,6 +75,9 @@ SERVER_PORT = 8765                                           # local UI + infere
 # 12 MP phone photos are ~48 MB each once decoded; 1920 keeps long annotation
 # sessions (hundreds of images) light. Raise it only if small fruit get missed.
 MAX_INFER_SIDE = 1920
+# The model process is restarted to hand all its memory back to the OS:
+INFER_RECYCLE_EVERY = 60          # after this many images
+INFER_RECYCLE_GROWTH_MB = 1000    # or sooner, if it grows this much
 
 # TensorRT engines are built on the deployed machine from models/dot-pt/*.pt
 # into models/dot-engine/. Mac/PC without TensorRT skip this and keep using .pt.
